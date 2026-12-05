@@ -59,6 +59,14 @@ class EcoNetApiInterface:
         self._locations: List = []
         self._equipment: Dict = {}
         self._mqtt_client = None
+        # location ids seen in MQTT traffic, by device_name ("*" = any)
+        self._learned_location_ids: Dict[str, str] = {}
+        # Commands published to .../device/desired (by us or by an app) are echoed back
+        # to every subscriber. They are requests, not equipment state, so by default
+        # only .../device/reported updates equipment state.
+        self.apply_desired_echo: bool = False
+        # last MQTT CONNACK result (0 = connected); None before the first attempt
+        self.last_connect_rc: Optional[int] = None
 
     @property
     def user_token(self) -> str:
@@ -81,6 +89,21 @@ class EcoNetApiInterface:
         this_class = cls(email, password)
         await this_class._authenticate({"email": email, "password": password})
         return this_class
+
+    async def reauthenticate(self) -> None:
+        """Log in again to get a fresh user token.
+
+        The MQTT client authenticates with the user token, and every reconnect reuses
+        it. Once the token stops being accepted, every reconnect is refused and no
+        updates arrive, so long-running clients should call this before subscribe().
+        On failure the previous token is kept and the error is raised.
+        """
+        await self._authenticate({"email": self.email, "password": self.password})
+
+    @property
+    def mqtt_connected(self) -> bool:
+        """Return True if the MQTT client is currently connected."""
+        return self._mqtt_client is not None and self._mqtt_client.is_connected()
 
     def check_mode_enum(self, equip, enumtext=None):
         # Fix enumeration of Emergency Heat in Thermostat, maybe others?
@@ -159,6 +182,34 @@ class EcoNetApiInterface:
             f"user/{self._account_id}/device/desired",
             payload=json.dumps(publish_payload),
         )
+
+    def publish_location(self, payload: Dict, location_id: str) -> bool:
+        """Publish a location-level command, as the EcoNet app does for Away.
+
+        Returns False if the MQTT client isn't connected (the message is dropped).
+        """
+        date_time = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        publish_payload = {"transactionId": f"ANDROID_{date_time}", "location_id": location_id}
+        publish_payload.update(payload)
+        if self._mqtt_client is None:
+            return False
+        info = self._mqtt_client.publish(
+            f"user/{self._account_id}/device/desired",
+            payload=json.dumps(publish_payload),
+        )
+        return info.rc == mqtt.MQTT_ERR_SUCCESS
+
+    def location_id_for(self, equipment: Equipment) -> Optional[str]:
+        """Return the location id an equipment belongs to, if known."""
+        for _location in self._locations:
+            for _equip in _location.get("equiptments") or []:
+                if (_equip.get("serial_number") == equipment.serial_number
+                        or _equip.get("device_name") == equipment.device_id):
+                    for _key in ("location_id", "id", "_id"):
+                        if _location.get(_key):
+                            return _location[_key]
+        return (self._learned_location_ids.get(equipment.device_id)
+                or self._learned_location_ids.get("*"))
 
     def unsubscribe(self) -> None:
         """Disconnect and stop the MQTT client, if any."""
@@ -290,15 +341,22 @@ class EcoNetApiInterface:
                 raise GenericHTTPError(resp.status)
 
     def _on_connect(self, client, userdata, flags, rc):
-        _LOGGER.debug(f"Connected with result code: {str(rc)}")
+        self.last_connect_rc = rc
+        if rc != 0:
+            # e.g. 5 = not authorized: the user token is no longer accepted. paho keeps
+            # retrying with the same token, so call reauthenticate() and subscribe().
+            _LOGGER.warning("EcoNet MQTT connection refused (result code %s)", rc)
+            return
+        _LOGGER.debug("Connected with result code: %s", rc)
         client.subscribe(f"user/{self._account_id}/device/reported")
         client.subscribe(f"user/{self._account_id}/device/desired")
 
     def _on_disconnect(self, client, userdata, rc):
         _LOGGER.debug(f"Disconnected with result code: {str(rc)}")
         if rc != 0:
-            _LOGGER.error("EcoNet MQTT unexpected disconnect. Attempting to reconnect.")
-            client.reconnect()
+            # loop_start()'s network thread reconnects by itself; calling reconnect()
+            # from inside this callback can raise and leave the client stopped.
+            _LOGGER.warning("EcoNet MQTT unexpected disconnect (result code %s); reconnecting", rc)
 
     def _on_message(self, client, userdata, msg):
         """When a MQTT message comes in push that update to the specified equipment"""
@@ -308,6 +366,19 @@ class EcoNetApiInterface:
             _LOGGER.debug(json.dumps(unpacked_json, indent=2))
             _name = unpacked_json.get("device_name")
             _serial = unpacked_json.get("serial_number")
+            if isinstance(unpacked_json, dict) and unpacked_json.get("location_id"):
+                self._learned_location_ids[_name or "*"] = unpacked_json["location_id"]
+            if msg.topic.endswith("/desired") and not self.apply_desired_echo:
+                # a command (ours or an app's), not equipment state; the equipment's
+                # answer follows on .../reported
+                return
+            if not _serial and _name and "@SIGNAL" not in str(unpacked_json):
+                # some reports carry only device_name; route them by it (@SIGNAL keeps
+                # the multi-zone handling below)
+                for _candidate in self._equipment.values():
+                    if _candidate.device_id == _name:
+                        _serial = _candidate.serial_number
+                        break
             key = _serial
             _equipment = self._equipment.get(key)
             if _equipment is not None:
