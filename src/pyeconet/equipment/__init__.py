@@ -255,9 +255,31 @@ class Equipment:
     def force_update_from_api(self):
         self._api.refresh_equipment(self)
 
-    def set_away_mode(self, away):
-        """Set the away mode for the equipment"""
-        if self.supports_away:
-            self._api.publish({"@AWAY": away}, self.device_id, self.serial_number)
-        else:
+    def set_away_mode(self, away) -> bool:
+        """Set away mode.
+
+        Away is a location-level setting: the EcoNet app publishes
+        {"location_id": ..., "@AWAY": bool}, and the cloud then reports the new state for
+        the location and for each piece of equipment in it. A device-level @AWAY is
+        ignored by at least some water heaters, so it is only used when the location id
+        is unknown. Returns False if the command could not be sent.
+        """
+        if not self.supports_away:
             _LOGGER.error("Unit isn't set up for away mode")
+            return False
+        # location-level is only proven for water heaters; other equipment keeps the
+        # device-level command it always used
+        location_id = (self._api.location_id_for(self)
+                       if self.type == EquipmentType.WATER_HEATER else None)
+        if location_id:
+            sent = self._api.publish_location({"@AWAY": bool(away)}, location_id)
+            if not sent:
+                _LOGGER.warning("Away not sent: EcoNet MQTT is not connected")
+            return sent
+        if self.type == EquipmentType.WATER_HEATER:
+            _LOGGER.warning("EcoNet location id unknown; sending device-level @AWAY")
+        if not self._api.mqtt_connected:
+            _LOGGER.warning("Away not sent: EcoNet MQTT is not connected")
+            return False
+        self._api.publish({"@AWAY": away}, self.device_id, self.serial_number)
+        return True
