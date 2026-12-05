@@ -267,12 +267,19 @@ class Equipment:
         if not self.supports_away:
             _LOGGER.error("Unit isn't set up for away mode")
             return False
-        location_id = self._api.location_id_for(self)
+        # location-level is only proven for water heaters; other equipment keeps the
+        # device-level command it always used
+        location_id = (self._api.location_id_for(self)
+                       if self.type == EquipmentType.WATER_HEATER else None)
         if location_id:
             sent = self._api.publish_location({"@AWAY": bool(away)}, location_id)
             if not sent:
                 _LOGGER.warning("Away not sent: EcoNet MQTT is not connected")
             return sent
-        _LOGGER.warning("EcoNet location id unknown; sending device-level @AWAY")
+        if self.type == EquipmentType.WATER_HEATER:
+            _LOGGER.warning("EcoNet location id unknown; sending device-level @AWAY")
+        if not self._api.mqtt_connected:
+            _LOGGER.warning("Away not sent: EcoNet MQTT is not connected")
+            return False
         self._api.publish({"@AWAY": away}, self.device_id, self.serial_number)
         return True
